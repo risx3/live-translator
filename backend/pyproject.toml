@@ -1,0 +1,24 @@
+[project]
+name = "live-translator"
+version = "1.0.0"
+description = "Real-time Indian language → English live translator"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.6",
+    "websockets>=13.1",
+    "python-dotenv>=1.0.1",
+    "numpy>=1.26.4,<2.0",
+    "faster-whisper>=1.0.3",
+    # On Apple Silicon (MPS) the default PyPI wheel includes MPS support.
+    # For CUDA on Linux, replace with the appropriate torch+cuXXX wheel.
+    "torch>=2.4.0",
+    "transformers>=4.44.2",
+    "sentencepiece>=0.2.0",
+    "sacremoses>=0.1.1",
+    "pydantic>=2.8.2",
+]
+
+[tool.uv]
+# Pure app — no need to build/install this project as a Python package.
+package = false
