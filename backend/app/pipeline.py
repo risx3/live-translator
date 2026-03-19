@@ -60,7 +60,10 @@ class TranslationPipeline:
             return
         self._active = False
         reset(self.vad_state)
-        # Signal workers to drain and exit
+        # Sentinel None to segment_queue causes the STT worker to exit and
+        # propagate a sentinel to translation_queue.  A second sentinel is
+        # also sent directly so the translate worker exits immediately even
+        # if the STT worker is blocked inside a long inference call.
         await self.segment_queue.put(None)
         await self.translation_queue.put(None)
         for t in self._tasks:
@@ -68,10 +71,11 @@ class TranslationPipeline:
                 await asyncio.wait_for(t, timeout=5.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 t.cancel()
+        # cancel_futures=True (Python 3.9+) discards any pending work in the pool.
         if self._stt_executor:
-            self._stt_executor.shutdown(wait=False)
+            self._stt_executor.shutdown(wait=False, cancel_futures=True)
         if self._translate_executor:
-            self._translate_executor.shutdown(wait=False)
+            self._translate_executor.shutdown(wait=False, cancel_futures=True)
         logger.info("Pipeline stopped.")
 
     async def feed_audio(self, raw_bytes: bytes) -> None:

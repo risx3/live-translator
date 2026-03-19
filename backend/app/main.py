@@ -2,6 +2,7 @@
 FastAPI application with lifespan model loading and /ws/translate WebSocket endpoint.
 """
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -22,6 +23,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Expected PCM frame size: 3200 float32 samples × 4 bytes = 12800 bytes
+_BYTES_PER_SAMPLE = 4
+
 _LANGUAGES_PAYLOAD = LanguagesMessage(
     languages=[
         LanguageInfo(code=code, name=cfg.name)
@@ -33,7 +37,8 @@ _LANGUAGES_PAYLOAD = LanguagesMessage(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting up — loading models…")
-    model_manager.load()
+    # Run in a thread so model I/O doesn't block the event loop
+    await asyncio.to_thread(model_manager.load)
     logger.info("Models loaded. Server ready.")
     yield
     logger.info("Shutting down.")
@@ -44,7 +49,7 @@ app = FastAPI(title="Live Translator", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,  # credentials=True is incompatible with wildcard origins
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -82,7 +87,11 @@ async def ws_translate(websocket: WebSocket):
             message = await websocket.receive()
 
             if "bytes" in message and message["bytes"]:
-                await pipeline.feed_audio(message["bytes"])
+                raw = message["bytes"]
+                if len(raw) % _BYTES_PER_SAMPLE != 0:
+                    logger.warning("Dropping malformed audio frame: %d bytes", len(raw))
+                else:
+                    await pipeline.feed_audio(raw)
 
             elif "text" in message and message["text"]:
                 try:

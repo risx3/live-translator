@@ -1,7 +1,8 @@
 """
 ModelManager: loads Faster-Whisper and Helsinki-NLP MarianMT models.
-Whisper runs on CPU with int8 quantisation (ARM64 NEON SIMD).
-MarianMT runs on MPS (Apple Silicon Metal Performance Shaders).
+
+Whisper uses CTranslate2 which supports CPU and CUDA (not MPS).
+MarianMT uses PyTorch and runs on the best available device: CUDA → MPS → CPU.
 
 Translation models are loaded lazily on first use and cached by model_id,
 so languages that share the same underlying model (e.g. all mul-en languages)
@@ -10,6 +11,7 @@ only load it once.
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -20,13 +22,26 @@ from transformers import MarianMTModel, MarianTokenizer
 
 logger = logging.getLogger(__name__)
 
-WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
-WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 
-# Prefer MPS, fall back to CPU
-_MPS_AVAILABLE = torch.backends.mps.is_available()
-TORCH_DEVICE = torch.device("mps") if _MPS_AVAILABLE else torch.device("cpu")
+def _detect_torch_device() -> torch.device:
+    """Pick the best available PyTorch device: CUDA → MPS → CPU."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+TORCH_DEVICE = _detect_torch_device()
+
+# faster-whisper/CTranslate2 supports CPU and CUDA (not MPS).
+# Default to cuda when available, otherwise cpu.
+_DEFAULT_WHISPER_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+_DEFAULT_COMPUTE_TYPE = "float16" if torch.cuda.is_available() else "int8"
+
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", _DEFAULT_WHISPER_DEVICE)
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", _DEFAULT_COMPUTE_TYPE)
 
 
 @dataclass
@@ -60,6 +75,7 @@ class ModelManager:
         self.whisper: WhisperModel | None = None
         # Keyed by model_id so shared models (mul-en) are only loaded once
         self._translation_cache: dict[str, tuple[MarianTokenizer, MarianMTModel]] = {}
+        self._cache_lock = threading.Lock()  # Guards concurrent _ensure_translation_model calls
         self._loaded = False
 
     # ------------------------------------------------------------------
@@ -80,9 +96,9 @@ class ModelManager:
         default_cfg = SUPPORTED_LANGUAGES[DEFAULT_LANGUAGE]
         self._ensure_translation_model(default_cfg.model_id)
 
-        if _MPS_AVAILABLE:
-            logger.info("Warming up MPS Metal shaders…")
-            self._warmup_mps(default_cfg)
+        if TORCH_DEVICE.type != "cpu":
+            logger.info("Warming up %s kernels…", TORCH_DEVICE.type.upper())
+            self._warmup_gpu(default_cfg)
 
         self._loaded = True
         logger.info("All models ready. Supported languages: %s", list(SUPPORTED_LANGUAGES.keys()))
@@ -90,18 +106,24 @@ class ModelManager:
     def _ensure_translation_model(
         self, model_id: str
     ) -> tuple[MarianTokenizer, MarianMTModel]:
-        """Load and cache a translation model by HuggingFace model_id."""
-        if model_id not in self._translation_cache:
-            logger.info("Loading translation model %s on %s…", model_id, TORCH_DEVICE)
-            tokenizer = MarianTokenizer.from_pretrained(model_id)
-            model = MarianMTModel.from_pretrained(model_id)
-            model = model.to(TORCH_DEVICE)
-            model.eval()
-            self._translation_cache[model_id] = (tokenizer, model)
-            logger.info("Loaded %s.", model_id)
-        return self._translation_cache[model_id]
+        """Load and cache a translation model by HuggingFace model_id.
 
-    def _warmup_mps(self, cfg: LanguageConfig) -> None:
+        Thread-safe: concurrent callers for the same model_id will block until
+        the first load completes rather than loading the model twice.
+        """
+        with self._cache_lock:
+            if model_id not in self._translation_cache:
+                logger.info("Loading translation model %s on %s…", model_id, TORCH_DEVICE)
+                tokenizer = MarianTokenizer.from_pretrained(model_id)
+                model = MarianMTModel.from_pretrained(model_id)
+                model = model.to(TORCH_DEVICE)
+                model.eval()
+                self._translation_cache[model_id] = (tokenizer, model)
+                logger.info("Loaded %s.", model_id)
+            return self._translation_cache[model_id]
+
+    def _warmup_gpu(self, cfg: LanguageConfig) -> None:
+        """Run a dummy forward pass to pre-compile GPU kernels/shaders."""
         tokenizer, model = self._translation_cache[cfg.model_id]
         dummy = cfg.prefix + " नमस्ते" if cfg.prefix else "नमस्ते"
         inputs = tokenizer([dummy], return_tensors="pt", padding=True).to(TORCH_DEVICE)

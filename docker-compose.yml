@@ -1,0 +1,73 @@
+services:
+  # -------------------------------------------------------------------------
+  # Backend — FastAPI + Whisper + MarianMT (CPU by default)
+  # -------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      WHISPER_MODEL: "${WHISPER_MODEL:-tiny}"
+      WHISPER_DEVICE: "${WHISPER_DEVICE:-cpu}"
+      WHISPER_COMPUTE_TYPE: "${WHISPER_COMPUTE_TYPE:-int8}"
+      # Set your HuggingFace token for higher download rate limits (optional)
+      HF_TOKEN: "${HF_TOKEN:-}"
+      PYTORCH_ENABLE_MPS_FALLBACK: "1"
+    volumes:
+      # Persist downloaded models across container restarts
+      - hf_cache:/app/models/huggingface
+      - whisper_cache:/root/.cache/whisper
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+
+  # -------------------------------------------------------------------------
+  # Frontend — React/Vite app served by nginx
+  # The build-arg wires the frontend to the backend WebSocket endpoint.
+  # -------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_WS_URL: "ws://localhost:8000/ws/translate"
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  hf_cache:
+  whisper_cache:
+
+# ---------------------------------------------------------------------------
+# NVIDIA GPU (CUDA) variant
+# ---------------------------------------------------------------------------
+# To enable CUDA, add the following override to a docker-compose.override.yml:
+#
+#   services:
+#     backend:
+#       build:
+#         args:
+#           BASE_IMAGE: nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+#       environment:
+#         WHISPER_DEVICE: cuda
+#         WHISPER_COMPUTE_TYPE: float16
+#       deploy:
+#         resources:
+#           reservations:
+#             devices:
+#               - driver: nvidia
+#                 count: 1
+#                 capabilities: [gpu]
+# ---------------------------------------------------------------------------

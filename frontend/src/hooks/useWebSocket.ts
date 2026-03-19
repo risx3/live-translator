@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServerMessage } from "../types/messages";
 
-const WS_URL = "ws://localhost:8000/ws/translate";
+// VITE_WS_URL can be set at build time for non-local deployments (e.g. Docker).
+// Default: connect to localhost where the backend dev server runs.
+const WS_URL = import.meta.env.VITE_WS_URL ?? "ws://localhost:8000/ws/translate";
 const RECONNECT_DELAY_MS = 2000;
 const MAX_RECONNECT_ATTEMPTS = 5;
 

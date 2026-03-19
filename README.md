@@ -1,12 +1,12 @@
 # Live Translator — Indian Languages → English
 
-Real-time translation of 10 major Indian languages to English, running fully offline on Apple Silicon.
+Real-time translation of 10 major Indian languages to English, running fully offline.
 
 | Stage | Detail |
 |---|---|
-| STT | Faster-Whisper tiny, int8, CPU (ARM64 NEON) |
-| Translation | Helsinki-NLP MarianMT models (MPS) |
-| Latency | ~650–800ms end-to-end |
+| STT | Faster-Whisper tiny, int8, CPU (or CUDA) |
+| Translation | Helsinki-NLP MarianMT models (CUDA → MPS → CPU) |
+| Latency | ~650–800 ms end-to-end (CPU), ~400–600 ms (GPU) |
 | Backend | Python · FastAPI · WebSockets |
 | Frontend | React · Vite · TypeScript · Web Audio API |
 
@@ -27,38 +27,43 @@ Real-time translation of 10 major Indian languages to English, running fully off
 | Punjabi | `pa` | Gurmukhi | `opus-mt-mul-en` |
 | Urdu | `ur` | Nastaliq | `opus-mt-ur-en` |
 
-Languages sharing `opus-mt-mul-en` load that model only once, so the RAM footprint is fixed regardless of how many languages are used in a session.
+Languages sharing `opus-mt-mul-en` load that model only once, so RAM footprint is fixed regardless of how many languages are used in a session.
 
 ---
 
 ## Quick Start
 
-### Backend — with `uv` (recommended)
+### Docker (recommended — works on any system)
 
 ```bash
-cd backend
-uv sync                  # creates .venv and installs all deps
-uv run python run.py     # → http://localhost:8000
+docker compose up --build
 ```
 
-### Backend — with pip
+- Frontend: http://localhost:8080
+- Backend: http://localhost:8000
+
+> Models (~375 MB total) are downloaded on first startup and cached in Docker volumes. Subsequent starts are instant.
+
+### Local — Backend with `uv`
 
 ```bash
 cd backend
-python -m venv .venv && source .venv/bin/activate
+cp .env.example .env       # edit if needed
+uv sync                    # creates .venv and installs all deps
+uv run python run.py       # → http://localhost:8000
+```
+
+### Local — Backend with `pip`
+
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python run.py
 ```
 
-> **First run** downloads Whisper tiny (~75 MB), the MarianMT model(s) you use from HuggingFace, and `sacremoses` data files. `opus-mt-mul-en` (~300 MB) is shared across 7 languages and only downloaded once.
-
-Verify the server is healthy:
-```
-GET http://localhost:8000/health
-→ {"status":"ok","models_loaded":true,"supported_languages":["hi","mr","gu","bn","ta","te","kn","ml","pa","ur"]}
-```
-
-### Frontend
+### Local — Frontend
 
 ```bash
 cd frontend
@@ -67,6 +72,8 @@ npm run dev     # → http://localhost:5173
 ```
 
 Open [http://localhost:5173](http://localhost:5173), pick a language, click **Start Translating**, and speak.
+
+> **First run** downloads Whisper tiny (~75 MB) and the MarianMT model(s) you use from HuggingFace. `opus-mt-mul-en` (~300 MB) is shared across 7 languages and downloaded once.
 
 ---
 
@@ -78,8 +85,8 @@ Browser mic (16 kHz mono)
   ↓ WebSocket binary frames
 FastAPI /ws/translate
   ↓ Energy VAD (30 ms frames, 300 ms silence flush, 3 s max-buffer flush)
-  ↓ faster-whisper.transcribe(language=<selected>)   [CPU ThreadPool]
-  ↓ MarianMT.generate(num_beams=2)                   [MPS ThreadPool]
+  ↓ faster-whisper.transcribe(language=<selected>)   [CPU/CUDA ThreadPool]
+  ↓ MarianMT.generate(num_beams=2)                   [CUDA/MPS/CPU ThreadPool]
   ↓ WebSocket JSON → browser
 ```
 
@@ -108,32 +115,59 @@ FastAPI /ws/translate
 | Variable | Default | Description |
 |---|---|---|
 | `WHISPER_MODEL` | `tiny` | Model size: `tiny`, `base`, `small`, `medium`, `large-v3` |
-| `WHISPER_DEVICE` | `cpu` | `cpu` or `cuda` |
-| `WHISPER_COMPUTE_TYPE` | `int8` | `int8`, `float16`, or `float32` |
+| `WHISPER_DEVICE` | auto | `cpu` or `cuda` — auto-detected at startup |
+| `WHISPER_COMPUTE_TYPE` | auto | `int8` (CPU) or `float16` (CUDA) — auto-detected at startup |
 | `HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `8000` | Server port |
-| `PYTORCH_ENABLE_MPS_FALLBACK` | `1` | Fall back to CPU for MPS-unsupported ops |
+| `PYTORCH_ENABLE_MPS_FALLBACK` | `1` | Fall back to CPU for MPS-unsupported ops (macOS) |
 | `HF_TOKEN` | _(unset)_ | Optional HuggingFace token for higher download rate limits |
 
-Put local overrides in `backend/.env.local` (gitignored).
+Copy `backend/.env.example` to `backend/.env` and adjust as needed.
 
 ---
 
-## Apple Silicon Notes
+## Platform Notes
 
-- **Whisper** runs on CPU with `int8` — CTranslate2 uses ARM64 NEON SIMD, achieving ~5–8× real-time on the `tiny` model.
-- **MarianMT** runs on MPS (`torch.device("mps")`). A warmup forward pass at startup pre-compiles Metal shaders so the first real translation is not slow.
-- `PYTORCH_ENABLE_MPS_FALLBACK=1` silently routes any op not yet in MPS to CPU.
+### CPU (any platform)
+All models work on CPU out of the box. Whisper uses CTranslate2 with SIMD (AVX2 on x86-64, NEON on ARM64). MarianMT runs on PyTorch CPU.
 
-## Latency Budget (Apple M-series)
+### CUDA (Linux / Windows with NVIDIA GPU)
+Set `WHISPER_DEVICE=cuda` and `WHISPER_COMPUTE_TYPE=float16`. MarianMT device is auto-detected (CUDA takes priority over MPS and CPU).
 
-| Stage | Time |
-|---|---|
-| AudioWorklet buffering | 200 ms |
-| VAD silence detection | 300 ms |
-| Whisper tiny (int8, ~1 s audio) | 100–200 ms |
-| MarianMT (MPS, short sentence) | 50–100 ms |
-| **Total end-to-end** | **~650–800 ms** |
+For Docker with GPU support, add an override file:
+```yaml
+# docker-compose.override.yml
+services:
+  backend:
+    environment:
+      WHISPER_DEVICE: cuda
+      WHISPER_COMPUTE_TYPE: float16
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+```
+Then run: `docker compose up --build`
+
+Requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html).
+
+### Apple Silicon (macOS)
+- **Whisper** runs on CPU (`int8`) — CTranslate2 does not support MPS. ARM64 NEON SIMD achieves ~5–8× real-time on the `tiny` model.
+- **MarianMT** auto-detects MPS and runs on Metal. A warmup pass at startup pre-compiles shaders so the first real translation is not slow.
+- Set `PYTORCH_ENABLE_MPS_FALLBACK=1` to silently route unsupported ops to CPU.
+
+## Latency Budget
+
+| Stage | CPU | GPU (CUDA/MPS) |
+|---|---|---|
+| AudioWorklet buffering | 200 ms | 200 ms |
+| VAD silence detection | 300 ms | 300 ms |
+| Whisper tiny (~1 s audio) | 100–200 ms | 50–100 ms |
+| MarianMT (short sentence) | 100–200 ms | 50–100 ms |
+| **Total end-to-end** | **~700–900 ms** | **~600–700 ms** |
 
 ---
 
@@ -163,9 +197,9 @@ Put local overrides in `backend/.env.local` (gitignored).
    ENERGY_THRESHOLD = 0.0005
    ```
 
-3. **Browser mic permission** — open DevTools → Console and look for a `getUserMedia` error. Make sure the browser has microphone permission for `localhost`.
+3. **Browser mic permission** — open DevTools → Console and look for a `getUserMedia` error.
 
-4. **WebSocket not connecting** — the Status Bar shows "Disconnected". Confirm the backend is running on `:8000` and there is no firewall blocking it.
+4. **WebSocket not connecting** — the Status Bar shows "Disconnected". Confirm the backend is running on `:8000`.
 
 ### `sacremoses` warning on startup
 
@@ -173,11 +207,22 @@ Put local overrides in `backend/.env.local` (gitignored).
 UserWarning: Recommended: pip install sacremoses.
 ```
 
-This means `sacremoses` is not installed. It is required for correct MarianMT tokenisation. Install it:
+`sacremoses` is required for correct MarianMT tokenisation. Install it:
 ```bash
 pip install sacremoses==0.1.1   # or: uv sync
 ```
 
 ### Slow first translation
 
-The first translation after startup is slower because Metal shaders are JIT-compiled by MPS. A warmup pass runs automatically at startup to minimise this. Subsequent translations are fast.
+A warmup forward pass runs at startup to pre-compile GPU kernels/Metal shaders. Subsequent translations are fast. If warmup still feels slow, the model is being downloaded for the first time.
+
+### Docker — models re-downloaded on every restart
+
+Ensure the named volumes exist and are mounted correctly:
+```bash
+docker volume ls | grep live-translator
+```
+If missing, remove and recreate:
+```bash
+docker compose down -v && docker compose up --build
+```
